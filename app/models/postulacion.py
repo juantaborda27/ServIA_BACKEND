@@ -50,6 +50,12 @@ class Postulacion(Base):
     estado: Mapped[str] = mapped_column(
         EstadoPostulacionEnum, nullable=False, server_default="pendiente"
     )
+    comision_retenida: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2), default=Decimal("0.00"), server_default=text("0.00"), nullable=False
+    )
+    comision_estado: Mapped[str] = mapped_column(
+        String(20), default="sin_cargo", server_default=text("'sin_cargo'"), nullable=False
+    )
     retirada_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )

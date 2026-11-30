@@ -209,6 +209,7 @@ class PrestadorService:
             data.pop(field, None)
         data["disponible"] = not ocupado
         data["ocupado"] = ocupado
+        data["saldo"] = float(data.get("saldo") or 0.0)
 
         # Aplanar datos del usuario relacionado (antes: prestador.pop("usuario", None))
         usuario = getattr(prestador, "usuario", None)

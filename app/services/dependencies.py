@@ -9,7 +9,8 @@ from app.repositories.dependencias import (
     get_servicio_repository,
     get_usuario_repository,
     get_conversacion_repository,
-    get_mensaje_repository
+    get_mensaje_repository,
+    get_recarga_repository,
 )
 from app.repositories.notificacion_repository import NotificacionRepository
 from app.repositories.postulacion_repository import PostulacionRepository
@@ -27,8 +28,10 @@ from app.services.mensaje_service import MensajeService
 from app.services.conversacion_service import ConversacionService
 from app.repositories.conversacion_repository import ConversacionRepository
 from app.repositories.mensaje_repository import MensajeRepository
+from app.repositories.recarga_repository import RecargaRepository
 from app.services.resena_service import ResenaService
 from app.services.notificacion_service import NotificacionService
+from app.services.wompi_service import WompiService
 
 
 def get_usuario_service(
@@ -85,3 +88,10 @@ def get_notificacion_service(
     repository: NotificacionRepository = Depends(get_notificacion_repository),
 ) -> NotificacionService:
     return NotificacionService(repository)
+
+
+def get_wompi_service(
+    recarga_repository: RecargaRepository = Depends(get_recarga_repository),
+    prestador_repository: PrestadorRepository = Depends(get_prestador_repository),
+) -> WompiService:
+    return WompiService(recarga_repository, prestador_repository)

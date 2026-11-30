@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Optional
 
 from fastapi import HTTPException, status
@@ -14,11 +15,36 @@ from app.models.postulacion import Postulacion
 from app.models.prestador import Prestador
 from app.models.publicacion import Publicacion
 
+COMISION_PORCENTAJE = Decimal("0.07")
+
 
 class PostulacionRepository:
 
     def __init__(self, db: AsyncSession):
         self.db = db
+
+    @staticmethod
+    def calcular_comision(precio_ofertado) -> Decimal:
+        return (Decimal(str(precio_ofertado)) * COMISION_PORCENTAJE).quantize(Decimal("0.01"))
+
+    async def _devolver_comision_postulacion(self, postulacion: Postulacion) -> Decimal:
+        retenida = Decimal(str(getattr(postulacion, "comision_retenida", 0) or 0))
+        if getattr(postulacion, "comision_estado", None) != "retenida" or retenida <= 0:
+            return Decimal("0.00")
+
+        prestador = (
+            await self.db.execute(
+                select(Prestador)
+                .where(Prestador.id == postulacion.prestador_id)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if prestador:
+            prestador.saldo = Decimal(str(prestador.saldo or 0)) + retenida
+
+        postulacion.comision_retenida = Decimal("0.00")
+        postulacion.comision_estado = "devuelta"
+        return retenida
 
     async def create(self, data: dict) -> Postulacion:
         data["estado"] = "pendiente"
@@ -157,12 +183,24 @@ class PostulacionRepository:
                     select(Prestador)
                     .options(selectinload(Prestador.usuario))
                     .where(Prestador.id == prestador_id)
+                    .with_for_update()
                 )
             ).scalar_one_or_none()
             if not prestador:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Debes estar registrado como prestador para enviar ofertas",
+                )
+
+            saldo_actual = Decimal(str(prestador.saldo or 0))
+            comision = self.calcular_comision(data["precio_ofertado"])
+            if saldo_actual < comision:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"Tu saldo disponible (${int(saldo_actual):,} COP) no alcanza para cubrir "
+                        f"el 7% de comisión (${int(comision):,} COP) de esta oferta."
+                    ),
                 )
 
             pub = (
@@ -228,10 +266,14 @@ class PostulacionRepository:
                 existente.mensaje = data["mensaje"]
                 existente.estado = "pendiente"
                 existente.retirada_at = None
+                existente.comision_retenida = Decimal("0.00")
+                existente.comision_estado = "sin_cargo"
                 postulacion = existente
             else:
                 data["estado"] = "pendiente"
                 data["prestador_id"] = prestador_id
+                data["comision_retenida"] = Decimal("0.00")
+                data["comision_estado"] = "sin_cargo"
                 postulacion = Postulacion(**data)
                 self.db.add(postulacion)
 
@@ -251,6 +293,117 @@ class PostulacionRepository:
                 },
             )
             self.db.add(notif)
+            await self.db.commit()
+            await self.db.refresh(postulacion)
+            return postulacion
+        except Exception:
+            await self.db.rollback()
+            raise
+
+    async def revertir_aceptacion(self, postulacion_id: str, user_id: str) -> Postulacion:
+        """Si el cliente se arrepiente, vuelve la postulación aceptada a pendiente y devuelve el 7%."""
+        try:
+            postulacion = (
+                await self.db.execute(
+                    select(Postulacion)
+                    .options(selectinload(Postulacion.publicacion))
+                    .where(Postulacion.id == postulacion_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if not postulacion:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Postulación no encontrada",
+                )
+            if not postulacion.publicacion or str(postulacion.publicacion.usuario_id) != str(user_id):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="No tienes permiso sobre esta publicación",
+                )
+            if postulacion.estado != "aceptada":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Solo se puede revertir una postulación aceptada",
+                )
+
+            await self._devolver_comision_postulacion(postulacion)
+            postulacion.estado = "pendiente"
+            postulacion.publicacion.estado = "activo"
+
+            await self.db.commit()
+            await self.db.refresh(postulacion)
+            return postulacion
+        except Exception:
+            await self.db.rollback()
+            raise
+
+    async def rechazar_postulacion(self, postulacion_id: str, user_id: str) -> Postulacion:
+        try:
+            postulacion = (
+                await self.db.execute(
+                    select(Postulacion)
+                    .options(selectinload(Postulacion.publicacion))
+                    .where(Postulacion.id == postulacion_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if not postulacion:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Postulación no encontrada",
+                )
+            if not postulacion.publicacion or str(postulacion.publicacion.usuario_id) != str(user_id):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="No tienes permiso sobre esta publicación",
+                )
+            if postulacion.estado not in ("pendiente", "en_espera"):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Solo se pueden rechazar postulaciones pendientes o en espera",
+                )
+
+            postulacion.estado = "rechazada"
+            await self._devolver_comision_postulacion(postulacion)
+            await self.db.commit()
+            await self.db.refresh(postulacion)
+            return postulacion
+        except Exception:
+            await self.db.rollback()
+            raise
+
+    async def revertir_aceptacion(self, postulacion_id: str, user_id: str) -> Postulacion:
+        """Si el cliente se arrepiente, vuelve la postulación aceptada a pendiente y devuelve el 7%."""
+        try:
+            postulacion = (
+                await self.db.execute(
+                    select(Postulacion)
+                    .options(selectinload(Postulacion.publicacion))
+                    .where(Postulacion.id == postulacion_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if not postulacion:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Postulación no encontrada",
+                )
+            if not postulacion.publicacion or str(postulacion.publicacion.usuario_id) != str(user_id):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="No tienes permiso sobre esta publicación",
+                )
+            if postulacion.estado != "aceptada":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Solo se puede revertir una postulación aceptada",
+                )
+
+            await self._devolver_comision_postulacion(postulacion)
+            postulacion.estado = "pendiente"
+            postulacion.publicacion.estado = "activo"
+
             await self.db.commit()
             await self.db.refresh(postulacion)
             return postulacion
@@ -355,19 +508,38 @@ class PostulacionRepository:
                     detail="El prestador ya tiene otro servicio activo en este momento",
                 )
 
+            comision = self.calcular_comision(postulacion.precio_ofertado)
+            saldo_actual = Decimal(str(prestador.saldo or 0))
+            if saldo_actual < comision:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"El prestador no cuenta con saldo suficiente para cubrir "
+                        f"el 7% de comisión (${int(comision):,} COP) del acuerdo."
+                    ),
+                )
+
+            prestador.saldo = saldo_actual - comision
+            postulacion.comision_retenida = comision
+            postulacion.comision_estado = "retenida"
             postulacion.estado = "aceptada"
             pub.estado = "acuerdo"
             prestador.disponible = False
 
-            # Las demás ofertas de esta publicación ya no fueron seleccionadas.
-            stmt_no_seleccionadas = (
-                sa_update(Postulacion)
-                .where(Postulacion.publicacion_id == pub.id)
-                .where(Postulacion.id != postulacion.id)
-                .where(Postulacion.estado.in_(["pendiente", "en_espera"]))
-                .values(estado="rechazada")
-            )
-            await self.db.execute(stmt_no_seleccionadas)
+            # Las demás ofertas de esta publicación ya no fueron seleccionadas:
+            # devolvemos su comisión retenida a cada prestador.
+            otras_pub = (
+                await self.db.execute(
+                    select(Postulacion)
+                    .where(Postulacion.publicacion_id == pub.id)
+                    .where(Postulacion.id != postulacion.id)
+                    .where(Postulacion.estado.in_(["pendiente", "en_espera"]))
+                    .with_for_update()
+                )
+            ).scalars().all()
+            for otra in otras_pub:
+                otra.estado = "rechazada"
+                await self._devolver_comision_postulacion(otra)
 
             # El mismo prestador no puede ser aceptado en otras publicaciones
             # mientras tenga este trabajo activo.
@@ -417,6 +589,79 @@ class PostulacionRepository:
             await self.db.rollback()
             raise
 
+    async def rechazar_postulacion(self, postulacion_id: str, user_id: str) -> Postulacion:
+        try:
+            postulacion = (
+                await self.db.execute(
+                    select(Postulacion)
+                    .options(selectinload(Postulacion.publicacion))
+                    .where(Postulacion.id == postulacion_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if not postulacion:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Postulación no encontrada",
+                )
+            if not postulacion.publicacion or str(postulacion.publicacion.usuario_id) != str(user_id):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="No tienes permiso sobre esta publicación",
+                )
+            if postulacion.estado not in ("pendiente", "en_espera"):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Solo se pueden rechazar postulaciones pendientes o en espera",
+                )
+
+            postulacion.estado = "rechazada"
+            await self._devolver_comision_postulacion(postulacion)
+            await self.db.commit()
+            await self.db.refresh(postulacion)
+            return postulacion
+        except Exception:
+            await self.db.rollback()
+            raise
+
+    async def revertir_aceptacion(self, postulacion_id: str, user_id: str) -> Postulacion:
+        """Si el cliente se arrepiente, vuelve la postulación aceptada a pendiente y devuelve el 7%."""
+        try:
+            postulacion = (
+                await self.db.execute(
+                    select(Postulacion)
+                    .options(selectinload(Postulacion.publicacion))
+                    .where(Postulacion.id == postulacion_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if not postulacion:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Postulación no encontrada",
+                )
+            if not postulacion.publicacion or str(postulacion.publicacion.usuario_id) != str(user_id):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="No tienes permiso sobre esta publicación",
+                )
+            if postulacion.estado != "aceptada":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Solo se puede revertir una postulación aceptada",
+                )
+
+            await self._devolver_comision_postulacion(postulacion)
+            postulacion.estado = "pendiente"
+            postulacion.publicacion.estado = "activo"
+
+            await self.db.commit()
+            await self.db.refresh(postulacion)
+            return postulacion
+        except Exception:
+            await self.db.rollback()
+            raise
+
     async def retirar_postulacion(self, postulacion_id: str, prestador_id: str) -> Postulacion:
         try:
             postulacion = (
@@ -447,6 +692,7 @@ class PostulacionRepository:
 
             postulacion.estado = "retirada"
             postulacion.retirada_at = datetime.now(timezone.utc)
+            await self._devolver_comision_postulacion(postulacion)
 
             if postulacion.publicacion:
                 self.db.add(
@@ -464,6 +710,117 @@ class PostulacionRepository:
                         },
                     )
                 )
+
+            await self.db.commit()
+            await self.db.refresh(postulacion)
+            return postulacion
+        except Exception:
+            await self.db.rollback()
+            raise
+
+    async def revertir_aceptacion(self, postulacion_id: str, user_id: str) -> Postulacion:
+        """Si el cliente se arrepiente, vuelve la postulación aceptada a pendiente y devuelve el 7%."""
+        try:
+            postulacion = (
+                await self.db.execute(
+                    select(Postulacion)
+                    .options(selectinload(Postulacion.publicacion))
+                    .where(Postulacion.id == postulacion_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if not postulacion:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Postulación no encontrada",
+                )
+            if not postulacion.publicacion or str(postulacion.publicacion.usuario_id) != str(user_id):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="No tienes permiso sobre esta publicación",
+                )
+            if postulacion.estado != "aceptada":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Solo se puede revertir una postulación aceptada",
+                )
+
+            await self._devolver_comision_postulacion(postulacion)
+            postulacion.estado = "pendiente"
+            postulacion.publicacion.estado = "activo"
+
+            await self.db.commit()
+            await self.db.refresh(postulacion)
+            return postulacion
+        except Exception:
+            await self.db.rollback()
+            raise
+
+    async def rechazar_postulacion(self, postulacion_id: str, user_id: str) -> Postulacion:
+        try:
+            postulacion = (
+                await self.db.execute(
+                    select(Postulacion)
+                    .options(selectinload(Postulacion.publicacion))
+                    .where(Postulacion.id == postulacion_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if not postulacion:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Postulación no encontrada",
+                )
+            if not postulacion.publicacion or str(postulacion.publicacion.usuario_id) != str(user_id):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="No tienes permiso sobre esta publicación",
+                )
+            if postulacion.estado not in ("pendiente", "en_espera"):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Solo se pueden rechazar postulaciones pendientes o en espera",
+                )
+
+            postulacion.estado = "rechazada"
+            await self._devolver_comision_postulacion(postulacion)
+            await self.db.commit()
+            await self.db.refresh(postulacion)
+            return postulacion
+        except Exception:
+            await self.db.rollback()
+            raise
+
+    async def revertir_aceptacion(self, postulacion_id: str, user_id: str) -> Postulacion:
+        """Si el cliente se arrepiente, vuelve la postulación aceptada a pendiente y devuelve el 7%."""
+        try:
+            postulacion = (
+                await self.db.execute(
+                    select(Postulacion)
+                    .options(selectinload(Postulacion.publicacion))
+                    .where(Postulacion.id == postulacion_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if not postulacion:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Postulación no encontrada",
+                )
+            if not postulacion.publicacion or str(postulacion.publicacion.usuario_id) != str(user_id):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="No tienes permiso sobre esta publicación",
+                )
+            if postulacion.estado != "aceptada":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Solo se puede revertir una postulación aceptada",
+                )
+
+            await self._devolver_comision_postulacion(postulacion)
+            postulacion.estado = "pendiente"
+            postulacion.publicacion.estado = "activo"
 
             await self.db.commit()
             await self.db.refresh(postulacion)

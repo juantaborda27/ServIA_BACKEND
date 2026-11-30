@@ -11,6 +11,7 @@ from app.repositories.servicio_repository import ServicioRepository
 from app.repositories.usuario_repository import UsuarioRepository
 from app.repositories.conversacion_repository import ConversacionRepository
 from app.repositories.mensaje_repository import MensajeRepository
+from app.repositories.recarga_repository import RecargaRepository
 
 
 def get_publicacion_repository(
@@ -64,3 +65,9 @@ def get_notificacion_repository(
     db: AsyncSession = Depends(get_db),
 ) -> NotificacionRepository:
     return NotificacionRepository(db)
+
+
+def get_recarga_repository(
+    db: AsyncSession = Depends(get_db),
+) -> RecargaRepository:
+    return RecargaRepository(db)

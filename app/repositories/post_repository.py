@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Optional
 
 from fastapi import HTTPException, status
@@ -435,6 +436,24 @@ class PublicacionRepository:
                     .with_for_update()
                 )
             ).scalar_one_or_none()
+            post_locked = (
+                await self.db.execute(
+                    select(Postulacion)
+                    .where(Postulacion.id == post_aceptada.id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if post_locked:
+                if post_locked.comision_estado == "retenida":
+                    post_locked.comision_estado = "cobrada"
+                elif post_locked.comision_estado != "cobrada":
+                    comision = (
+                        Decimal(str(post_locked.precio_ofertado)) * Decimal("0.07")
+                    ).quantize(Decimal("0.01"))
+                    if prestador:
+                        prestador.saldo = Decimal(str(prestador.saldo or 0)) - comision
+                    post_locked.comision_retenida = comision
+                    post_locked.comision_estado = "cobrada"
             if prestador:
                 prestador.disponible = True
                 await self._reactivar_ofertas_prestador(prestador.id)
@@ -517,14 +536,31 @@ class PublicacionRepository:
             pub.cancelled_by = user_id
             pub.cancellation_reason = motivo
 
-            await self.db.execute(
-                sa_update(Postulacion)
-                .where(
-                    Postulacion.publicacion_id == pub.id,
-                    Postulacion.estado.in_(["pendiente", "en_espera", "aceptada"]),
+            postulaciones_pub = (
+                await self.db.execute(
+                    select(Postulacion)
+                    .where(
+                        Postulacion.publicacion_id == pub.id,
+                        Postulacion.estado.in_(["pendiente", "en_espera", "aceptada"]),
+                    )
+                    .with_for_update()
                 )
-                .values(estado="rechazada")
-            )
+            ).scalars().all()
+            for post_item in postulaciones_pub:
+                post_item.estado = "rechazada"
+                retenida = Decimal(str(getattr(post_item, "comision_retenida", 0) or 0))
+                if getattr(post_item, "comision_estado", None) == "retenida" and retenida > 0:
+                    prest_refund = (
+                        await self.db.execute(
+                            select(Prestador)
+                            .where(Prestador.id == post_item.prestador_id)
+                            .with_for_update()
+                        )
+                    ).scalar_one_or_none()
+                    if prest_refund:
+                        prest_refund.saldo = Decimal(str(prest_refund.saldo or 0)) + retenida
+                    post_item.comision_retenida = Decimal("0.00")
+                    post_item.comision_estado = "devuelta"
 
             if post_aceptada:
                 prestador = (

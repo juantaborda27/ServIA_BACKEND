@@ -129,17 +129,10 @@ class PostulacionService:
                 "estado": "aceptada",
             }
 
-        postulacion = await self.get_postulacion(postulacion_id)
         if nuevo_estado == EstadoPostulacion.rechazada:
-            await self._verificar_dueno_publicacion(postulacion, user_id)
-            if postulacion.estado not in ("pendiente", "en_espera"):
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="Solo se pueden rechazar postulaciones pendientes o en espera",
-                )
-            return await self.repository.update(
-                postulacion_id,
-                {"estado": nuevo_estado.value},
+            return await self.repository.rechazar_postulacion(
+                postulacion_id=postulacion_id,
+                user_id=str(user_id),
             )
 
         if nuevo_estado == EstadoPostulacion.retirada:
@@ -163,19 +156,11 @@ class PostulacionService:
         }
 
     async def revertir_aceptacion(self, postulacion_id: str, user_id: str):
-        """Si el cliente se arrepiente, vuelve la postulación aceptada a pendiente."""
-        postulacion = await self.get_postulacion(postulacion_id)
-        await self._verificar_dueno_publicacion(postulacion, user_id)
-
-        if postulacion.estado != "aceptada":
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Solo se puede revertir una postulación aceptada"
-            )
-
-        pub_id = str(getattr(postulacion, "publicacion_id", None) or postulacion.get("publicacion_id"))
-        await self.repository.actualizar_estado_publicacion(pub_id, "activo")
-        return await self.repository.update(postulacion_id, {"estado": "pendiente"})
+        """Si el cliente se arrepiente, vuelve la postulación aceptada a pendiente y devuelve el 7%."""
+        return await self.repository.revertir_aceptacion(
+            postulacion_id=postulacion_id,
+            user_id=str(user_id),
+        )
 
     async def delete_postulacion(self, postulacion_id: str, prestador_id: str):
         postulacion = await self.get_postulacion(postulacion_id)

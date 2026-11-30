@@ -14,6 +14,7 @@ from app.routers import resenas
 from app.routers import notificacion
 from app.routers import categoria
 from app.routers import ubicacion
+from app.routers import pagos
 from app.core.database import engine, Base
 from app.core.connectionManager import manager_connection
 from app.core.seed import seed_categorias
@@ -27,6 +28,18 @@ async def lifespan(app: FastAPI):
         # Evita carreras cuando las dos tareas ECS arrancan al mismo tiempo.
         await conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('servia_schema_init'))"))
         await conn.run_sync(Base.metadata.create_all)
+        await conn.execute(
+            text(
+                "ALTER TABLE postulaciones "
+                "ADD COLUMN IF NOT EXISTS comision_retenida NUMERIC(12, 2) NOT NULL DEFAULT 0.00"
+            )
+        )
+        await conn.execute(
+            text(
+                "ALTER TABLE postulaciones "
+                "ADD COLUMN IF NOT EXISTS comision_estado VARCHAR(20) NOT NULL DEFAULT 'sin_cargo'"
+            )
+        )
         await seed_categorias(conn)
         #await crear_funciones(conn)
     await manager_connection.start()
@@ -63,6 +76,7 @@ app.include_router(resenas.router)
 app.include_router(notificacion.router)
 app.include_router(categoria.router)
 app.include_router(ubicacion.router)
+app.include_router(pagos.router)
 # 4. Ruta raíz
 @app.get("/")
 def root():

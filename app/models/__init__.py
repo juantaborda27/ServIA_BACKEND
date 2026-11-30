@@ -5,6 +5,7 @@ from app.models.postulacion import Postulacion
 from app.models.prestador import Prestador
 from app.models.publicacion import Publicacion
 from app.models.publicacion_imagen import PublicacionImagen
+from app.models.recarga_saldo import RecargaSaldo
 from app.models.resena import Resena
 from app.models.servicio import Servicio
 from app.models.usuario import Usuario
@@ -19,6 +20,7 @@ __all__ = [
     "Prestador",
     "Publicacion",
     "PublicacionImagen",
+    "RecargaSaldo",
     "Resena",
     "Servicio",
     "Usuario",

@@ -43,3 +43,12 @@ AWS_S3_REGION = os.getenv("AWS_S3_REGION", os.getenv("AWS_REGION", "us-east-1"))
 S3_PRESIGNED_URL_TTL_SECONDS = int(os.getenv("S3_PRESIGNED_URL_TTL_SECONDS", "3600"))
 MAX_PUBLICATION_IMAGE_BYTES = int(os.getenv("MAX_PUBLICATION_IMAGE_BYTES", str(12 * 1024 * 1024)))
 SQL_ECHO = os.getenv("SQL_ECHO", "false").strip().lower() in {"1", "true", "yes", "on"}
+
+WOMPI_ENVIRONMENT = os.getenv("WOMPI_ENVIRONMENT", "sandbox").strip()
+WOMPI_CHECKOUT_URL = os.getenv("WOMPI_CHECKOUT_URL", "https://checkout.wompi.co/p/").strip()
+WOMPI_API_URL = os.getenv("WOMPI_API_URL", "https://sandbox.wompi.co/v1").strip().rstrip("/")
+WOMPI_PUBLIC_KEY = os.getenv("WOMPI_PUBLIC_KEY", "").strip() or None
+WOMPI_PRIVATE_KEY = os.getenv("WOMPI_PRIVATE_KEY", "").strip() or None
+WOMPI_INTEGRITY_SECRET = os.getenv("WOMPI_INTEGRITY_SECRET", "").strip() or None
+WOMPI_EVENTS_SECRET = os.getenv("WOMPI_EVENTS_SECRET", "").strip() or None
+WOMPI_REDIRECT_URL = os.getenv("WOMPI_REDIRECT_URL", "").strip() or None

@@ -56,6 +56,14 @@ async def get_mi_perfil_prestador(
     return await services.get_prestador(current_user.id)
 
 
+@router.get("/mi-saldo")
+async def get_mi_saldo(
+    current_user=Depends(get_current_user),
+    services: PrestadorService = Depends(get_prestador_service),
+):
+    return await services.get_mi_saldo(str(current_user.id))
+
+
 @router.get("/mi-ubicacion")
 async def get_mi_ubicacion(
     current_user=Depends(get_current_user),
