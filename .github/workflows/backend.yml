@@ -54,23 +54,12 @@ jobs:
           cache: pip
       - run: pip install -r requirements.txt pytest pytest-asyncio
 
-      - name: Initialize base schema, seed data, and stamp Alembic
+      - name: Initialize base schema and apply migrations
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
         run: |
-          python -c "
-          import asyncio
-          import app.main
-          from app.core.database import engine, Base
-          from app.core.seed import seed_categorias
-
-          async def init_db():
-              async with engine.begin() as conn:
-                  await conn.run_sync(Base.metadata.create_all)
-                  await seed_categorias(conn)
-              await engine.dispose()
-
-          asyncio.run(init_db())
-          "
-          alembic stamp head
+          docker exec -i "$POSTGRES_CONTAINER" psql -U postgres -d servia_test -v ON_ERROR_STOP=1 < init.sql
+          alembic upgrade head
 
       - name: Run tests
         run: pytest -q
@@ -100,34 +89,90 @@ jobs:
         uses: aws-actions/amazon-ecr-login@v2
 
       - name: Build and push image
+        id: image
         env:
           REGISTRY: ${{ steps.login-ecr.outputs.registry }}
           REPOSITORY: ${{ vars.AWS_ECR_REPOSITORY }}
         run: |
-          docker build -t "$REGISTRY/$REPOSITORY:${GITHUB_SHA}" -t "$REGISTRY/$REPOSITORY:latest" .
-          docker push "$REGISTRY/$REPOSITORY:${GITHUB_SHA}"
-          docker push "$REGISTRY/$REPOSITORY:latest"
+          IMAGE="$REGISTRY/$REPOSITORY:$GITHUB_SHA"
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
+          echo "uri=$IMAGE" >> "$GITHUB_OUTPUT"
+
+      - name: Register release task definition
+        id: release
+        env:
+          CLUSTER: ${{ vars.AWS_ECS_CLUSTER }}
+          SERVICE: ${{ vars.AWS_ECS_SERVICE }}
+          IMAGE: ${{ steps.image.outputs.uri }}
+          ECS_CONTAINER: ${{ vars.AWS_ECS_CONTAINER }}
+        run: |
+          set -euo pipefail
+          SERVICE_JSON=$(aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" --query 'services[0]' --output json)
+          CURRENT=$(jq -er '.taskDefinition' <<< "$SERVICE_JSON")
+          DEFINITION=$(aws ecs describe-task-definition --task-definition "$CURRENT" --query taskDefinition --output json)
+          if [ -z "$ECS_CONTAINER" ]; then
+            ECS_CONTAINER=$(jq -r '[.loadBalancers[]?.containerName] | unique | if length == 1 then .[0] else "" end' <<< "$SERVICE_JSON")
+          fi
+          if [ -z "$ECS_CONTAINER" ]; then
+            ECS_CONTAINER=$(jq -er '.containerDefinitions | if length == 1 then .[0].name else error("Set AWS_ECS_CONTAINER for this service") end' <<< "$DEFINITION")
+          fi
+          jq -e --arg name "$ECS_CONTAINER" '.containerDefinitions | any(.name == $name)' <<< "$DEFINITION" > /dev/null
+          jq --arg name "$ECS_CONTAINER" --arg image "$IMAGE" '
+            del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy, .deregisteredAt)
+            | (.containerDefinitions[] | select(.name == $name) | .image) = $image
+          ' <<< "$DEFINITION" > "$RUNNER_TEMP/servia-release-task.json"
+          TASK_DEFINITION=$(aws ecs register-task-definition --cli-input-json "file://$RUNNER_TEMP/servia-release-task.json" --query taskDefinition.taskDefinitionArn --output text)
+          {
+            echo "task_definition=$TASK_DEFINITION"
+            echo "container=$ECS_CONTAINER"
+            echo "network=$(jq -ec '.networkConfiguration' <<< "$SERVICE_JSON")"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Run database migrations inside the VPC
         env:
           CLUSTER: ${{ vars.AWS_ECS_CLUSTER }}
-          SERVICE: ${{ vars.AWS_ECS_SERVICE }}
+          TASK_DEFINITION: ${{ steps.release.outputs.task_definition }}
+          ECS_CONTAINER: ${{ steps.release.outputs.container }}
+          NETWORK: ${{ steps.release.outputs.network }}
         run: |
-          NETWORK=$(aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" --query 'services[0].networkConfiguration' --output json)
-          TASK_DEFINITION=$(aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" --query 'services[0].taskDefinition' --output text)
-          OVERRIDES='{"containerOverrides":[{"name":"api","command":["alembic","upgrade","head"]}]}'
-          TASK_ARN=$(aws ecs run-task --cluster "$CLUSTER" --task-definition "$TASK_DEFINITION" --launch-type FARGATE --network-configuration "$NETWORK" --overrides "$OVERRIDES" --query 'tasks[0].taskArn' --output text)
-          test "$TASK_ARN" != "None"
-          aws ecs wait tasks-stopped --cluster "$CLUSTER" --tasks "$TASK_ARN"
-          EXIT_CODE=$(aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$TASK_ARN" --output json | jq -r '.tasks[0].containers[] | select(.name == "api") | .exitCode')
-          test "$EXIT_CODE" = "0"
+          set -euo pipefail
+          OVERRIDES=$(jq -cn --arg name "$ECS_CONTAINER" '{containerOverrides:[{name:$name,command:["alembic","upgrade","head"]}]}')
+          START=$(aws ecs run-task --cluster "$CLUSTER" --task-definition "$TASK_DEFINITION" --launch-type FARGATE --network-configuration "$NETWORK" --overrides "$OVERRIDES" --output json)
+          if ! TASK_ARN=$(jq -er '.tasks[0].taskArn' <<< "$START"); then
+            jq '.failures | map({arn, reason, detail})' <<< "$START"
+            exit 1
+          fi
+          echo "Migration task: $TASK_ARN"
+          aws ecs wait tasks-stopped --cluster "$CLUSTER" --tasks "$TASK_ARN" || echo "::warning::ECS waiter did not finish"
+          RESULT=$(aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$TASK_ARN" --output json)
+          jq '{failures, tasks: [.tasks[] | {stopCode, stoppedReason, lastStatus, containers: [.containers[] | {name, exitCode, reason}]}]}' <<< "$RESULT"
+          if ! jq -e --arg name "$ECS_CONTAINER" '
+            .tasks[0] | .lastStatus == "STOPPED" and any(.containers[]; .name == $name and .exitCode == 0)
+          ' <<< "$RESULT" > /dev/null; then
+            LOG_CONFIG=$(aws ecs describe-task-definition --task-definition "$TASK_DEFINITION" --query taskDefinition.containerDefinitions --output json |
+              jq -c --arg name "$ECS_CONTAINER" '.[] | select(.name == $name) | .logConfiguration')
+            if [ "$(jq -r '.logDriver' <<< "$LOG_CONFIG")" = "awslogs" ]; then
+              LOG_GROUP=$(jq -r '.options["awslogs-group"] // empty' <<< "$LOG_CONFIG")
+              LOG_REGION=$(jq -r '.options["awslogs-region"] // empty' <<< "$LOG_CONFIG")
+              LOG_PREFIX=$(jq -r '.options["awslogs-stream-prefix"] // empty' <<< "$LOG_CONFIG")
+              if [ -n "$LOG_GROUP" ] && [ -n "$LOG_REGION" ] && [ -n "$LOG_PREFIX" ]; then
+                LOG_STREAM="$LOG_PREFIX/$ECS_CONTAINER/${TASK_ARN##*/}"
+                aws logs get-log-events --region "$LOG_REGION" --log-group-name "$LOG_GROUP" --log-stream-name "$LOG_STREAM" --limit 35 --query 'events[].message' --output text |
+                  sed -E 's#[[:alnum:]+.-]+://[^[:space:]]+#[REDACTED_URL]#g' ||
+                  echo "::warning::CloudWatch migration logs unavailable"
+              fi
+            fi
+            echo "::error::Database migrations failed. The running service was not updated."
+            exit 1
+          fi
 
-      - name: Deploy latest image
+      - name: Deploy migrated release
         run: >-
           aws ecs update-service
           --cluster "${{ vars.AWS_ECS_CLUSTER }}"
           --service "${{ vars.AWS_ECS_SERVICE }}"
-          --force-new-deployment
+          --task-definition "${{ steps.release.outputs.task_definition }}"
           --query 'service.serviceArn'
           --output text
 
