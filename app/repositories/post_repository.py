@@ -193,7 +193,7 @@ class PublicacionRepository:
                         "Cancelado"
                         if pub.estado == "cancelado"
                         else (
-                            "Pendiente de confirmaciÃ³n"
+                            "Pendiente de confirmación"
                             if pub.estado == "pendiente_confirmacion"
                             else ("En progreso" if pub.estado == "en_progreso" else "Acuerdo")
                         )
@@ -358,7 +358,7 @@ class PublicacionRepository:
             if not es_prestador:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Solo el profesional asignado puede reportar la finalizaciÃ³n",
+                    detail="Solo el profesional asignado puede reportar la finalización",
                 )
 
             if pub.estado != "en_progreso":
@@ -373,8 +373,8 @@ class PublicacionRepository:
             self.db.add(
                 Notificacion(
                     usuario_id=pub.usuario_id,
-                    titulo="Confirma la finalizaciÃ³n del servicio",
-                    mensaje="El profesional reportÃ³ que el trabajo terminÃ³. Revisa y confirma la finalizaciÃ³n.",
+                    titulo="Confirma la finalización del servicio",
+                    mensaje="El profesional reportó que el trabajo terminó. Revisa y confirma la finalización.",
                     tipo="finalizacion_pendiente",
                     referencia_id=str(pub.id),
                     data={
@@ -404,25 +404,25 @@ class PublicacionRepository:
             if not pub:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
-                    detail="PublicaciÃ³n no encontrada",
+                    detail="Publicación no encontrada",
                 )
 
             if str(pub.usuario_id) != str(user_id):
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Solo el cliente propietario puede confirmar la finalizaciÃ³n",
+                    detail="Solo el cliente propietario puede confirmar la finalización",
                 )
             if pub.estado != "pendiente_confirmacion":
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
-                    detail=f"No se puede confirmar la finalizaciÃ³n desde el estado '{pub.estado}'",
+                    detail=f"No se puede confirmar la finalización desde el estado '{pub.estado}'",
                 )
 
             post_aceptada = await self.get_postulacion_aceptada(publicacion_id)
             if not post_aceptada:
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
-                    detail="La publicaciÃ³n no tiene un profesional asignado",
+                    detail="La publicación no tiene un profesional asignado",
                 )
 
             now = datetime.now(timezone.utc)
@@ -473,8 +473,8 @@ class PublicacionRepository:
             self.db.add(
                 Notificacion(
                     usuario_id=post_aceptada.prestador_id,
-                    titulo="FinalizaciÃ³n confirmada",
-                    mensaje="El cliente confirmÃ³ que el servicio finalizÃ³ correctamente.",
+                    titulo="Finalización confirmada",
+                    mensaje="El cliente confirmó que el servicio finalizó correctamente.",
                     tipo="servicio_completado",
                     referencia_id=str(pub.id),
                     data={

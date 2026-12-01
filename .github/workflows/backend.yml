@@ -20,13 +20,13 @@ jobs:
       postgres:
         image: postgres:16
         env:
-          POSTGRES_DB: servia
-          POSTGRES_USER: servia_admin
-          POSTGRES_PASSWORD: 12345678
+          POSTGRES_DB: servia_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U servia_admin -d servia"
+          --health-cmd "pg_isready -U postgres"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
@@ -41,14 +41,14 @@ jobs:
           --health-retries 5
 
     env:
-      DATABASE_URL: postgresql+asyncpg://servia_admin:12345678@localhost:5432/servia
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/servia_test
       JWT_SECRET_KEY: github-actions-test-secret-with-at-least-32-characters
-      REDIS_URL: redis://localhost:6379/0
+      REDIS_URL: redis://127.0.0.1:6379/0
       REDIS_REQUIRED: "true"
 
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
           cache: pip
@@ -108,22 +108,18 @@ jobs:
           docker push "$REGISTRY/$REPOSITORY:${GITHUB_SHA}"
           docker push "$REGISTRY/$REPOSITORY:latest"
 
-      - name: Sync Alembic history inside the VPC
+      - name: Run database migrations inside the VPC
         env:
           CLUSTER: ${{ vars.AWS_ECS_CLUSTER }}
           SERVICE: ${{ vars.AWS_ECS_SERVICE }}
         run: |
           NETWORK=$(aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" --query 'services[0].networkConfiguration' --output json)
           TASK_DEFINITION=$(aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" --query 'services[0].taskDefinition' --output text)
-          OVERRIDES='{"containerOverrides":[{"name":"api","command":["alembic","stamp","head"]}]}'
+          OVERRIDES='{"containerOverrides":[{"name":"api","command":["alembic","upgrade","head"]}]}'
           TASK_ARN=$(aws ecs run-task --cluster "$CLUSTER" --task-definition "$TASK_DEFINITION" --launch-type FARGATE --network-configuration "$NETWORK" --overrides "$OVERRIDES" --query 'tasks[0].taskArn' --output text)
-          echo "Task ARN: $TASK_ARN"
           test "$TASK_ARN" != "None"
           aws ecs wait tasks-stopped --cluster "$CLUSTER" --tasks "$TASK_ARN"
-          TASK_INFO=$(aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$TASK_ARN" --output json)
-          echo "$TASK_INFO" | jq -r '.tasks[0] | "Stopped reason: \(.stoppedReason // "N/A")"'
-          EXIT_CODE=$(echo "$TASK_INFO" | jq -r '.tasks[0].containers[] | select(.name == "api") | .exitCode')
-          echo "Container exit code: $EXIT_CODE"
+          EXIT_CODE=$(aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$TASK_ARN" --output json | jq -r '.tasks[0].containers[] | select(.name == "api") | .exitCode')
           test "$EXIT_CODE" = "0"
 
       - name: Deploy latest image

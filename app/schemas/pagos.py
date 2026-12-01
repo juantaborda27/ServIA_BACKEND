@@ -7,6 +7,11 @@ from pydantic import BaseModel, Field
 class RecargaWompiCreate(BaseModel):
     monto: int = Field(..., ge=10000, description="Valor de recarga en COP (mínimo 10.000)")
     redirect_url: Optional[str] = None
+    solo_pruebas: bool = False
+
+
+class VerificacionManualWompi(BaseModel):
+    transaccion_id: str = Field(min_length=1, max_length=120, pattern=r"^[a-zA-Z0-9_-]+$")
 
 
 class RecargaWompiResponse(BaseModel):

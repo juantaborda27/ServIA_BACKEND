@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Optional
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 from fastapi import HTTPException, status
@@ -13,6 +13,7 @@ from sqlalchemy import select
 from app.core.config import (
     WOMPI_API_URL,
     WOMPI_CHECKOUT_URL,
+    WOMPI_ENVIRONMENT,
     WOMPI_EVENTS_SECRET,
     WOMPI_INTEGRITY_SECRET,
     WOMPI_PRIVATE_KEY,
@@ -44,6 +45,53 @@ class WompiService:
     ):
         self.recarga_repository = recarga_repository
         self.prestador_repository = prestador_repository
+
+    @staticmethod
+    def verificar_entorno_pruebas():
+        if (
+            WOMPI_ENVIRONMENT.lower() != "sandbox"
+            or WOMPI_API_URL != "https://sandbox.wompi.co/v1"
+            or not (WOMPI_PUBLIC_KEY or "").startswith("pub_test_")
+            or not (WOMPI_PRIVATE_KEY or "").startswith("prv_test_")
+        ):
+            raise HTTPException(status_code=403, detail="La confirmación manual requiere Wompi Sandbox.")
+
+    async def verificar_prueba(self, prestador_id: str, referencia: str, transaccion_id: str) -> dict:
+        self.verificar_entorno_pruebas()
+        recarga = await self.recarga_repository.get_by_referencia(referencia)
+        if not recarga or str(recarga.prestador_id) != prestador_id:
+            raise HTTPException(status_code=404, detail="Recarga no encontrada.")
+        keys = parse_qs(urlsplit(recarga.checkout_url).query).get("public-key", [])
+        if keys != [WOMPI_PUBLIC_KEY]:
+            raise HTTPException(status_code=409, detail="La recarga no pertenece al checkout de pruebas actual.")
+        if recarga.wompi_transaction_id and recarga.wompi_transaction_id != transaccion_id:
+            raise HTTPException(status_code=409, detail="La recarga está asociada a otra transacción.")
+
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                response = await client.get(
+                    f"https://sandbox.wompi.co/v1/transactions/{transaccion_id}",
+                    headers={"Authorization": f"Bearer {WOMPI_PRIVATE_KEY}"},
+                )
+                response.raise_for_status()
+                tx = response.json().get("data")
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                raise HTTPException(status_code=404, detail="Transacción de prueba no encontrada en Wompi.")
+            raise HTTPException(status_code=502, detail="No pudimos consultar Wompi Sandbox.")
+        except (httpx.RequestError, ValueError, AttributeError):
+            raise HTTPException(status_code=502, detail="No pudimos consultar Wompi Sandbox.")
+
+        if not isinstance(tx, dict) or tx.get("id") != transaccion_id or tx.get("reference") != referencia:
+            raise HTTPException(status_code=409, detail="La transacción no corresponde a esta recarga.")
+        result = await self._aplicar_estado_transaccion(
+            tx, expected_transaction_id=transaccion_id, expected_provider=prestador_id,
+        )
+        recarga = result.get("recarga")
+        if recarga is None:
+            raise HTTPException(status_code=404, detail="Recarga no encontrada.")
+        prestador = await self.prestador_repository.get_by_id(prestador_id)
+        return self._serialize_recarga(recarga, saldo_disponible=float(prestador.saldo or 0) if prestador else 0)
 
     @staticmethod
     def _serialize_recarga(recarga, saldo_disponible: Optional[float] = None) -> dict:
@@ -185,7 +233,8 @@ class WompiService:
         )
 
     async def _aplicar_estado_transaccion(
-        self, tx: dict, raw_event: Optional[dict] = None
+        self, tx: dict, raw_event: Optional[dict] = None,
+        *, expected_transaction_id: Optional[str] = None, expected_provider: Optional[str] = None,
     ) -> dict:
         referencia = (tx.get("reference") or "").strip()
         if not referencia:
@@ -199,6 +248,12 @@ class WompiService:
             if not recarga:
                 await db.rollback()
                 return {"status": "ignored", "reason": "reference_not_found"}
+
+            if expected_provider and (
+                str(recarga.prestador_id) != expected_provider
+                or recarga.wompi_transaction_id not in (None, expected_transaction_id)
+            ):
+                raise HTTPException(status_code=409, detail="La recarga cambió durante la verificación.")
 
             amount_in_cents = int(tx.get("amount_in_cents") or 0)
             currency = (tx.get("currency") or "").upper()

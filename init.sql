@@ -126,11 +126,35 @@ CREATE TABLE IF NOT EXISTS postulaciones (
     disponibilidad VARCHAR(100) NOT NULL,
     mensaje TEXT NOT NULL,
     estado estado_postulacion NOT NULL DEFAULT 'pendiente',
+    comision_retenida NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    comision_estado VARCHAR(20) NOT NULL DEFAULT 'sin_cargo',
     retirada_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ DEFAULT now() NOT NULL,
     updated_at TIMESTAMPTZ DEFAULT now() NOT NULL,
     CONSTRAINT uq_prestador_solicitud UNIQUE (publicacion_id, prestador_id)
 );
+
+-- 2.9 Recargas de saldo mediante Wompi
+CREATE TABLE IF NOT EXISTS recargas_saldo (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    prestador_id UUID NOT NULL REFERENCES prestadores(id) ON DELETE CASCADE,
+    referencia VARCHAR(120) NOT NULL UNIQUE,
+    monto NUMERIC(12, 2) NOT NULL,
+    monto_en_centavos BIGINT NOT NULL,
+    moneda VARCHAR(10) NOT NULL DEFAULT 'COP',
+    estado VARCHAR(30) NOT NULL DEFAULT 'pendiente',
+    saldo_acreditado BOOLEAN NOT NULL DEFAULT FALSE,
+    wompi_transaction_id VARCHAR(120),
+    metodo_pago VARCHAR(60),
+    checkout_url TEXT NOT NULL,
+    wompi_payload JSONB,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    confirmed_at TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS ix_recargas_saldo_prestador_id
+    ON recargas_saldo(prestador_id);
 
 -- 2.9 Reseñas y Calificaciones (Obligatorias tras finalizar servicio)
 CREATE TABLE IF NOT EXISTS resenas (

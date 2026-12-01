@@ -3,7 +3,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, Header, Request
 
 from app.dependencies.auth import get_current_user
-from app.schemas.pagos import RecargaWompiCreate
+from app.schemas.pagos import RecargaWompiCreate, VerificacionManualWompi
 from app.services.dependencies import get_wompi_service
 from app.services.wompi_service import WompiService
 
@@ -20,6 +20,8 @@ async def iniciar_recarga_wompi(
     service: WompiService = Depends(get_wompi_service),
 ):
     """Crea una recarga pendiente en DB y devuelve la URL de checkout de Wompi."""
+    if data.solo_pruebas:
+        service.verificar_entorno_pruebas()
     return await service.iniciar_recarga(
         prestador_id=str(current_user.id),
         monto=data.monto,
@@ -44,6 +46,16 @@ async def verificar_recarga_wompi(
 ):
     """Consulta el estado de una recarga y sincroniza con Wompi si sigue pendiente."""
     return await service.verificar_recarga(str(current_user.id), referencia)
+
+
+@router.post("/recargas/{referencia}/verificar-prueba")
+async def verificar_prueba_wompi(
+    referencia: str,
+    data: VerificacionManualWompi,
+    current_user=Depends(get_current_user),
+    service: WompiService = Depends(get_wompi_service),
+):
+    return await service.verificar_prueba(str(current_user.id), referencia, data.transaccion_id)
 
 
 @router.post("/webhook")

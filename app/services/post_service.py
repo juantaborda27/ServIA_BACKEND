@@ -191,7 +191,7 @@ class PublicacionService:
         return await self.repository.iniciar_trabajo_atomico(publicacion_id, str(user_id))
 
     async def completar_trabajo(self, publicacion_id: str, user_id: str):
-        """El prestador asignado solicita confirmaciÃ³n de finalizaciÃ³n."""
+        """El prestador asignado solicita confirmación de finalización."""
         return await self.repository.solicitar_finalizacion_atomico(publicacion_id, str(user_id))
 
     async def confirmar_finalizacion(self, publicacion_id: str, user_id: str):

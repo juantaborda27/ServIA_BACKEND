@@ -127,7 +127,7 @@ async def confirmar_finalizacion_trabajo(
     current_user=Depends(get_current_user),
     services: PublicacionService = Depends(get_publicacion_service),
 ):
-    """El cliente confirma la finalizaciÃ³n y libera al profesional."""
+    """El cliente confirma la finalización y libera al profesional."""
     return await services.confirmar_finalizacion(
         publicacion_id=publicacion_id,
         user_id=current_user.id,

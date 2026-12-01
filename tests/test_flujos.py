@@ -60,7 +60,15 @@ async def _crear_usuario(db: AsyncSession, prefix: str, es_prestador: bool = Fal
     db.add(user)
     await db.flush()
     if es_prestador:
-        db.add(Prestador(id=uid, descripcion="Prestador test", disponible=True, verificado=True))
+        db.add(
+            Prestador(
+                id=uid,
+                descripcion="Prestador test",
+                disponible=True,
+                verificado=True,
+                saldo=1_000_000,
+            )
+        )
         if categoria_id:
             db.add(Especialidad(prestador_id=uid, categoria_id=categoria_id))
     await db.commit()
@@ -213,6 +221,19 @@ async def test_ofertas_retirada_y_validaciones(db_session: AsyncSession):
                 headers=_auth(cliente),
             )
             assert r_own.status_code in (400, 403)
+
+            # La regla de comision debe bloquear a un profesional sin saldo.
+            otro_pres_model = (await db_session.execute(
+                select(Prestador).where(Prestador.id == otro_pres.id)
+            )).scalar_one()
+            otro_pres_model.saldo = 0
+            await db_session.commit()
+            r_sin_saldo = await client.post(
+                "/postulaciones",
+                json={"publicacion_id": pub_id, "precio_ofertado": 50000, "disponibilidad": "Hoy", "mensaje": "Sin saldo"},
+                headers=_auth(otro_pres),
+            )
+            assert r_sin_saldo.status_code == 400
 
             # Crear oferta válida
             r_of = await client.post(
